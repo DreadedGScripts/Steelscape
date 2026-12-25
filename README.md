@@ -50,11 +50,10 @@ so GitHub's web upload can handle it.
 9. From then on: the site keeps a local copy in that browser and
    backs up to Neon under your callsign, so phone and PC stay in sync
    through the server.
-9b. **Set your password (new):** first login *with* a password claims
-   your callsign — the server stores only a scrypt hash, and you get a
-   one-time recovery code (`SS-XXXX-XXXX-XXXX`) to screenshot/save.
-   Forgot password → login screen → reset with that code (it rotates).
-   Until you claim it, the callsign stays legacy/unprotected and
+9b. **Set your password:** first login *with* a password claims
+   your callsign — the server stores only a scrypt hash. Change it any
+   time in Settings → Online server. Until you claim it, the callsign
+   stays legacy/unprotected and
    first-come — claim DrahMah promptly. Local/offline play always
    works; a protected server soldier needs the password (or the
    session token this browser saved). Admin mode unlocks for

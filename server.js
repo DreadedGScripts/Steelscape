@@ -29,7 +29,7 @@ const ADMIN_CALLSIGNS = new Set(String(process.env.ADMIN_CALLSIGNS || 'drahmah')
 let listings = new Map(); // id -> {id, sellerId, sellerName, item, qty, price, createdAt}
 let clans = new Map();    // name(lower) -> {name, leader, members:Set of names}
 let playerSaves = new Map(); // name(lower) -> {name, data, updatedAt} (fallback mode only)
-let accounts = new Map();    // name(lower) -> {name, passHash, recoveryHash, createdAt, updatedAt}
+let accounts = new Map();    // name(lower) -> {name, passHash, createdAt, updatedAt} (legacy recoveryHash may exist on old records; unused)
 let friendLists = new Map(); // name(lower) -> {name, friends:[display], requests:[display]}
 let authSecret = process.env.AUTH_SECRET || null; // else generated + persisted (server_meta / state file)
 let db = null;            // pg Pool when Neon is connected
@@ -83,11 +83,11 @@ const persistClan = c => dbWrite('clan upsert',
   [c.name, c.leader, JSON.stringify([...c.members])]);
 
 const persistAccount = a => dbWrite('account upsert',
-  `INSERT INTO accounts (name_key, display_name, pass_hash, recovery_hash, created_at, updated_at)
-   VALUES ($1,$2,$3,$4,to_timestamp($5/1000.0),to_timestamp($6/1000.0))
+  `INSERT INTO accounts (name_key, display_name, pass_hash, created_at, updated_at)
+   VALUES ($1,$2,$3,to_timestamp($4/1000.0),to_timestamp($5/1000.0))
    ON CONFLICT (name_key) DO UPDATE SET display_name=EXCLUDED.display_name, pass_hash=EXCLUDED.pass_hash,
-     recovery_hash=EXCLUDED.recovery_hash, updated_at=EXCLUDED.updated_at`,
-  [a.name.toLowerCase(), a.name, a.passHash, a.recoveryHash, a.createdAt, a.updatedAt]);
+     updated_at=EXCLUDED.updated_at`,
+  [a.name.toLowerCase(), a.name, a.passHash, a.createdAt, a.updatedAt]);
 const persistFriends = f => dbWrite('friends upsert',
   `INSERT INTO friend_lists (name_key, display_name, friends, requests, updated_at)
    VALUES ($1,$2,$3::jsonb,$4::jsonb,now())
@@ -136,7 +136,7 @@ async function initDb() {
     for (const r of c.rows) clans.set(r.name.toLowerCase(), { name: r.name, leader: r.leader, members: new Set(r.members || []) });
     const a = await db.query('SELECT * FROM accounts');
     for (const r of a.rows) accounts.set(r.name_key, {
-      name: r.display_name, passHash: r.pass_hash, recoveryHash: r.recovery_hash,
+      name: r.display_name, passHash: r.pass_hash,
       createdAt: r.created_at ? new Date(r.created_at).getTime() : Date.now(),
       updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now(),
     });
@@ -164,7 +164,7 @@ async function initDb() {
   }
 }
 
-// ---------- accounts: password + recovery code (hashes only, ever) ----------
+// ---------- accounts: password claim/login/change (hashes only, ever) ----------
 const { promisify } = require('util');
 const scryptAsync = promisify(crypto.scrypt);
 function ensureSecret() {
@@ -182,12 +182,6 @@ async function verifySecret(secret, stored) {
   const want = Buffer.from(hex, 'hex');
   return want.length === hash.length && crypto.timingSafeEqual(want, hash);
 }
-const RECOVERY_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-function newRecoveryCode() {
-  const part = () => Array.from({ length: 4 }, () => RECOVERY_ALPHABET[crypto.randomInt(RECOVERY_ALPHABET.length)]).join('');
-  return `SS-${part()}-${part()}-${part()}`;
-}
-const normRecovery = code => String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 function makeToken(name) {
   ensureSecret();
   const payload = Buffer.from(JSON.stringify({
@@ -358,18 +352,17 @@ wss.on('connection', (ws) => {
         return send(ws, { type: 'auth', event: 'status', ok: true, name, hasAccount: !!account, hasSave: await hasSaveFor(name), admin: !!account && isAdminName });
       }
       if (action === 'register') {
-        if (account) return fail('account-exists', 'That callsign already has a password. Log in, or reset with your recovery code.');
+        if (account) return fail('account-exists', 'That callsign already has a password. Log in with it instead.');
         const password = String(msg.password || '');
         if (password.length < 6 || password.length > 128) return fail('weak-password', 'Password must be 6-128 characters.');
-        const recoveryCode = newRecoveryCode();
         const now = Date.now();
-        const acct = { name, passHash: await hashSecret(password), recoveryHash: await hashSecret(normRecovery(recoveryCode)), createdAt: now, updatedAt: now };
+        const acct = { name, passHash: await hashSecret(password), createdAt: now, updatedAt: now };
         accounts.set(key, acct); persistAccount(acct); saveState();
-        return send(ws, { type: 'auth', event: 'register', ok: true, name, token: makeToken(name), recoveryCode, admin: isAdminName });
+        return send(ws, { type: 'auth', event: 'register', ok: true, name, token: makeToken(name), admin: isAdminName });
       }
       if (action === 'login') {
         if (!account) return send(ws, { type: 'auth', event: 'login', ok: false, code: 'no-account', error: 'No password set for that callsign yet.', name, hasSave: await hasSaveFor(name) });
-        if (!authFailOk(key)) return fail('locked', 'Too many wrong passwords. Wait, or reset with your recovery code.');
+        if (!authFailOk(key)) return fail('locked', 'Too many wrong passwords. Wait a while, then try again.');
         if (!(await verifySecret(String(msg.password || ''), account.passHash))) { authFailed(key); return fail('bad-password', 'Wrong password for that callsign.'); }
         authFails.delete(key);
         return send(ws, { type: 'auth', event: 'login', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
@@ -379,36 +372,17 @@ wss.on('connection', (ws) => {
         if (!data) return fail('bad-token', 'Session expired — log in with your password.');
         return send(ws, { type: 'auth', event: 'token', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
       }
-      if (action === 'reset') {
-        if (!account) return fail('no-account', 'No password set for that callsign yet — set one instead.');
-        if (!authFailOk(key)) return fail('locked', 'Too many attempts. Wait a while, then try your recovery code again.');
-        const password = String(msg.password || '');
-        if (password.length < 6 || password.length > 128) return fail('weak-password', 'New password must be 6-128 characters.');
-        if (!(await verifySecret(normRecovery(msg.recoveryCode), account.recoveryHash))) { authFailed(key); return fail('bad-recovery', 'That recovery code does not match this callsign.'); }
-        const recoveryCode = newRecoveryCode();
-        account.passHash = await hashSecret(password);
-        account.recoveryHash = await hashSecret(normRecovery(recoveryCode));
-        account.updatedAt = Date.now();
-        persistAccount(account); saveState(); authFails.delete(key);
-        return send(ws, { type: 'auth', event: 'reset', ok: true, name: account.name, token: makeToken(account.name), recoveryCode, admin: isAdminName });
-      }
-      if (action === 'change' || action === 'rotate-recovery') {
+      if (action === 'change') {
         if (!account) return fail('no-account', 'No password set for that callsign yet.');
         const viaToken = verifyToken(msg.token, name);
         const viaPassword = msg.password ? await verifySecret(String(msg.password), account.passHash) : false;
         if (!viaToken && !viaPassword) { authFailed(key); return fail('bad-password', 'Current password is wrong.'); }
-        let recoveryCode = null;
-        if (action === 'change') {
-          const password = String(msg.newPassword || '');
-          if (password.length < 6 || password.length > 128) return fail('weak-password', 'New password must be 6-128 characters.');
-          account.passHash = await hashSecret(password);
-        } else {
-          recoveryCode = newRecoveryCode();
-          account.recoveryHash = await hashSecret(normRecovery(recoveryCode));
-        }
+        const password = String(msg.newPassword || '');
+        if (password.length < 6 || password.length > 128) return fail('weak-password', 'New password must be 6-128 characters.');
+        account.passHash = await hashSecret(password);
         account.updatedAt = Date.now();
         persistAccount(account); saveState();
-        return send(ws, { type: 'auth', event: action, ok: true, name: account.name, token: makeToken(account.name), recoveryCode, admin: isAdminName });
+        return send(ws, { type: 'auth', event: action, ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
       }
       return fail('bad-action', 'Unknown account action.');
     }
