@@ -1,0 +1,17 @@
+# Render Blueprint — deploy with: Render Dashboard > New > Blueprint > pick this repo.
+# DATABASE_URL: paste your Neon connection string when Render prompts for it
+# (sync: false = Render asks you; the value is never stored in this repo).
+# NEVER commit the real connection string to GitHub or share it with anyone.
+services:
+  - type: web
+    name: steelscape-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DATABASE_URL
+        sync: false
