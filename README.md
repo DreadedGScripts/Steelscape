@@ -1,7 +1,8 @@
 # SteelScape — game + multiplayer server (Render free hosting)
 
 **Play at https://steelscape.onrender.com** — that link IS the game now.
-`GET /` serves the standalone game client from `public/`; the same Node
+`GET /` serves the game from the single self-contained `index.html`
+in the repo root (all JS/CSS inlined — no folders); the same Node
 service relays multiplayer over WebSocket (presence, world/clan chat,
 face-to-face trade, Market Exchange listings, clans, player saves).
 Market listings, clans and saves persist in **Neon free Postgres** (via
@@ -14,17 +15,19 @@ Binds `process.env.PORT`.
 
 You already have the server live; this update adds the game itself to
 the same link. Nothing about Neon or `DATABASE_URL` changes.
+**No folders this time** — the whole game is one `index.html` file,
+so GitHub's web upload can handle it.
 
-1. Unzip `steelscape-render-full.zip` on your PC. Inside: `server.js`,
-   `package.json`, `render.yaml`, `README.md`, `public/` (the game:
-   `index.html` + `assets/`), `test/`, `examples/`.
+1. Unzip `steelscape-render-onefile.zip` on your PC. Inside are just
+   6 flat files: `index.html` (the whole game), `server.js`,
+   `package.json`, `render.yaml`, `README.md`, `.gitignore`.
 2. Go to your existing GitHub repo (the one Render deploys from) →
    **Add file → Upload files**.
-3. Drag in EVERYTHING from the unzipped folder, including the whole
-   `public` folder. GitHub will ask about replacing existing files —
-   that's expected: `server.js`, `render.yaml`, `README.md` and
-   `test/test.js` changed, `public/` is new.
-4. Click **Commit changes** (commit straight to `main`).
+3. Drag in all 6 files (or click "choose your files" and select all
+   6). GitHub replaces the ones that already exist — that's expected.
+   No folder dragging needed.
+4. Click **Commit changes** (commit straight to `main`). Your repo
+   should now list `index.html` alongside `server.js`.
 5. Render redeploys automatically when `main` changes. Open
    render.com → your `steelscape` service → **Logs** and wait for
    `SteelScape server listening on port ... (game: GET /, health: GET /health, db: neon)`
@@ -49,10 +52,10 @@ the same link. Nothing about Neon or `DATABASE_URL` changes.
    through the server. No password yet — anyone who logs in with your
    exact callsign could load it, so keep it yours.
 
-Future game updates work the same way: replace `public/` (and
+Future game updates work the same way: replace `index.html` (and
 `server.js` if it changed) in GitHub, commit, Render redeploys.
 
-Sizes/limits, honestly: the game client is ~1.6 MB uncompressed
+Sizes/limits, honestly: the game is one ~1.6 MB `index.html`
 (~460 KB gzipped, which is what browsers download). Render free:
 512 MB RAM, sleeps after ~15 min idle (~30–60 s wake), 100 players
 per room cap in code. Neon free: 1 GB. Plenty for friends/testing,

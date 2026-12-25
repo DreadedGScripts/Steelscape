@@ -1,7 +1,8 @@
 // SteelScape server — built for Render free web services.
-// Binds process.env.PORT (Render sets it). GET / serves the standalone
-// game client from public/ (so https://steelscape.onrender.com IS the
-// game), health JSON at GET /health and /healthz, WebSocket upgrade on
+// Binds process.env.PORT (Render sets it). GET / serves the game from
+// the single self-contained ./index.html next to this file (so
+// https://steelscape.onrender.com IS the game — no public/ folder to
+// upload), health JSON at GET /health and /healthz, WebSocket upgrade on
 // the same port. Protocol is JSON messages; see README.md.
 'use strict';
 const http = require('http');
@@ -138,46 +139,35 @@ function rateOk(p, bucket, limit, windowMs) {
   arr.push(now); p.rates[bucket] = arr; return true;
 }
 
-// ---------- HTTP (game client at /, health at /health + /healthz) ----------
-const PUBLIC_DIR = path.join(__dirname, 'public');
-const MIME = {
-  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8', '.json': 'application/json',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
-  '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
-  '.woff2': 'font/woff2', '.map': 'application/json',
-};
-const staticCache = new Map(); // file -> {mtimeMs, body, gz, etag}
-function serveStatic(req, res, urlPath) {
-  let rel;
-  try { rel = decodeURIComponent(urlPath); } catch { res.writeHead(400); return res.end('bad request'), true; }
-  if (rel === '/' || rel === '') rel = '/index.html';
-  const file = path.normalize(path.join(PUBLIC_DIR, rel));
-  if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(403); res.end('forbidden'); return true; }
+// ---------- HTTP (game at /, health at /health + /healthz) ----------
+// The whole game is ONE self-contained index.html in the repo root
+// (JS/CSS inlined), so uploading to GitHub is flat files only —
+// no folders to drag.
+const INDEX_FILE = path.join(__dirname, 'index.html');
+let indexCache = null; // {mtimeMs, body, gz, etag}
+function serveIndex(req, res) {
   let stat;
-  try { stat = fs.statSync(file); } catch { return false; } // not a file: caller 404s
+  try { stat = fs.statSync(INDEX_FILE); } catch { return false; }
   if (!stat.isFile()) return false;
-  let entry = staticCache.get(file);
-  if (!entry || entry.mtimeMs !== stat.mtimeMs) {
-    const body = fs.readFileSync(file);
-    entry = {
+  if (!indexCache || indexCache.mtimeMs !== stat.mtimeMs) {
+    const body = fs.readFileSync(INDEX_FILE);
+    indexCache = {
       mtimeMs: stat.mtimeMs, body,
       gz: body.length > 1024 ? zlib.gzipSync(body, { level: 9 }) : null,
       etag: '"' + crypto.createHash('sha1').update(body).digest('hex').slice(0, 16) + '"',
     };
-    staticCache.set(file, entry);
   }
   const headers = {
-    'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-    // Filenames are stable across deploys, so revalidate every load
-    // (ETag makes unchanged files a cheap 304) — updates just appear.
+    'Content-Type': 'text/html; charset=utf-8',
+    // Filename is stable across deploys, so revalidate every load
+    // (ETag makes an unchanged file a cheap 304) — updates just appear.
     'Cache-Control': 'no-cache',
-    ETag: entry.etag,
+    ETag: indexCache.etag,
     'X-Content-Type-Options': 'nosniff',
   };
-  if (req.headers['if-none-match'] === entry.etag) { res.writeHead(304, headers); res.end(); return true; }
-  const useGz = entry.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
-  const payload = useGz ? entry.gz : entry.body;
+  if (req.headers['if-none-match'] === indexCache.etag) { res.writeHead(304, headers); res.end(); return true; }
+  const useGz = indexCache.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const payload = useGz ? indexCache.gz : indexCache.body;
   if (useGz) { headers['Content-Encoding'] = 'gzip'; headers.Vary = 'Accept-Encoding'; }
   headers['Content-Length'] = payload.length;
   res.writeHead(200, headers);
@@ -193,10 +183,11 @@ const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end('method not allowed'); }
   if (urlPath === '/health' || urlPath === '/healthz') return healthJson(res);
-  if (serveStatic(req, res, urlPath)) return;
-  // No public/ client deployed yet: keep the old behaviour at / so the
-  // service still answers health-style instead of erroring.
-  if (urlPath === '/') return healthJson(res);
+  if (urlPath === '/' || urlPath === '/index.html') {
+    if (serveIndex(req, res)) return;
+    // index.html not uploaded yet: answer health-style instead of erroring.
+    return healthJson(res);
+  }
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('not found');
 });
