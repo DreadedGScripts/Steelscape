@@ -1,12 +1,63 @@
-# SteelScape Multiplayer Server (Render free hosting)
+# SteelScape — game + multiplayer server (Render free hosting)
 
-Node.js WebSocket relay server for SteelScape: rooms/world presence, player
-position/state relay, world/clan/trade chat, face-to-face trade relay,
-Market Exchange listings, clans, and player saves. Market listings, clans
-and saves persist in **Neon free Postgres** (via `DATABASE_URL`), so they
-survive Render redeploys and spin-downs. Dependencies: `ws`, `pg`. Binds
-`process.env.PORT`, health check at `GET /` (includes `"db":"neon"` when
-the database is connected, `"file"`/`"fallback"` when it is not).
+**Play at https://steelscape.onrender.com** — that link IS the game now.
+`GET /` serves the standalone game client from `public/`; the same Node
+service relays multiplayer over WebSocket (presence, world/clan chat,
+face-to-face trade, Market Exchange listings, clans, player saves).
+Market listings, clans and saves persist in **Neon free Postgres** (via
+`DATABASE_URL`), so they survive Render redeploys and spin-downs.
+Health JSON moved to `GET /health` (also `/healthz`) — includes
+`"db":"neon"` when the database is connected. Dependencies: `ws`, `pg`.
+Binds `process.env.PORT`.
+
+## UPDATE your existing GitHub + Render deploy (play outside Muse)
+
+You already have the server live; this update adds the game itself to
+the same link. Nothing about Neon or `DATABASE_URL` changes.
+
+1. Unzip `steelscape-render-full.zip` on your PC. Inside: `server.js`,
+   `package.json`, `render.yaml`, `README.md`, `public/` (the game:
+   `index.html` + `assets/`), `test/`, `examples/`.
+2. Go to your existing GitHub repo (the one Render deploys from) →
+   **Add file → Upload files**.
+3. Drag in EVERYTHING from the unzipped folder, including the whole
+   `public` folder. GitHub will ask about replacing existing files —
+   that's expected: `server.js`, `render.yaml`, `README.md` and
+   `test/test.js` changed, `public/` is new.
+4. Click **Commit changes** (commit straight to `main`).
+5. Render redeploys automatically when `main` changes. Open
+   render.com → your `steelscape` service → **Logs** and wait for
+   `SteelScape server listening on port ... (game: GET /, health: GET /health, db: neon)`
+   and status **Live**. (No auto-deploy? **Manual Deploy → Deploy
+   latest commit**.)
+6. Optional but recommended: Render → your service → **Settings →
+   Health Check Path** → set it to `/health` → Save. (`/` is the game
+   now; `/health` is the JSON. The game page also returns 200, so this
+   isn't an emergency — but `/health` is the honest check.)
+7. Open **https://steelscape.onrender.com** — the SteelScape login
+   screen loads instead of the JSON. First load after idle can take
+   ~1 minute while the free server wakes.
+8. **Your soldier:** log in with your exact callsign (**DrahMah**).
+   Your save is mirrored on the server (Neon) from Muse, and the
+   standalone site loads it automatically on login — same level,
+   credits, gear and progress. Wait for the server to wake/connect
+   before creating anything new; if a creation screen shows while it
+   wakes, don't deploy a new soldier over it — the check runs first
+   and a fresh character can't overwrite your server save.
+9. From then on: the site keeps a local copy in that browser and
+   backs up to Neon under your callsign, so phone and PC stay in sync
+   through the server. No password yet — anyone who logs in with your
+   exact callsign could load it, so keep it yours.
+
+Future game updates work the same way: replace `public/` (and
+`server.js` if it changed) in GitHub, commit, Render redeploys.
+
+Sizes/limits, honestly: the game client is ~1.6 MB uncompressed
+(~460 KB gzipped, which is what browsers download). Render free:
+512 MB RAM, sleeps after ~15 min idle (~30–60 s wake), 100 players
+per room cap in code. Neon free: 1 GB. Plenty for friends/testing,
+not a launch MMO; the server is a relay, not authoritative (clients
+own inventories — a modified client could cheat).
 
 ## Deploy on Render (free) — step by step
 
@@ -34,7 +85,7 @@ account. No card needed for any of them.
    `steelscape-server` → Create.
 3. On the repo page click **uploading an existing file**, drag in
    everything from the unzipped folder (`server.js`, `package.json`,
-   `render.yaml`, `README.md`, `test/`, `examples/` — NOT `node_modules`
+   `render.yaml`, `README.md`, `public/`, `test/`, `examples/` — NOT `node_modules`
    if present), then **Commit changes**.
 4. Go to render.com → sign up / sign in (use "Sign in with GitHub").
 5. Click **New +** → **Blueprint** → connect your GitHub → pick the
@@ -55,8 +106,8 @@ account. No card needed for any of them.
    wrong — re-copy it from Neon and update the Render env var. The game
    still runs meanwhile, just without durable saves.
 8. Your server URL is shown at the top, like
-   `https://steelscape-server-xxxx.onrender.com`.
-   Open it in a browser — you should see JSON like
+   `https://steelscape-server-xxxx.onrender.com`. Open it — that's the
+   game login screen. For the health JSON open `<your-url>/health`:
    `{"ok":true,"game":"SteelScape","players":0,...,"db":"neon"}`.
    `"db":"neon"` means listings/clans/saves are permanent.
 9. In the game client, connect with the same host over **wss://**:
@@ -114,7 +165,7 @@ friends/testing; add real accounts before any public launch.
 ## Run / test locally
 
 1. `npm install`
-2. `npm start` → http://localhost:3000 shows the health JSON.
+2. `npm start` → http://localhost:3000 is the game, http://localhost:3000/health is the health JSON.
 3. `npm test` → boots the server (no `DATABASE_URL` needed — file
    fallback), connects two clients, and checks presence, movement, chat,
    trade, market, clan chat, save/load and abuse guards.

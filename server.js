@@ -1,11 +1,14 @@
-// SteelScape multiplayer relay server — built for Render free web services.
-// Binds process.env.PORT (Render sets it), health endpoint at GET /,
-// WebSocket upgrade on the same port. Protocol is JSON messages; see README.md.
+// SteelScape server — built for Render free web services.
+// Binds process.env.PORT (Render sets it). GET / serves the standalone
+// game client from public/ (so https://steelscape.onrender.com IS the
+// game), health JSON at GET /health and /healthz, WebSocket upgrade on
+// the same port. Protocol is JSON messages; see README.md.
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -135,13 +138,67 @@ function rateOk(p, bucket, limit, windowMs) {
   arr.push(now); p.rates[bucket] = arr; return true;
 }
 
-// ---------- HTTP (health + info) ----------
+// ---------- HTTP (game client at /, health at /health + /healthz) ----------
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
+  '.ico': 'image/x-icon', '.txt': 'text/plain; charset=utf-8',
+  '.woff2': 'font/woff2', '.map': 'application/json',
+};
+const staticCache = new Map(); // file -> {mtimeMs, body, gz, etag}
+function serveStatic(req, res, urlPath) {
+  let rel;
+  try { rel = decodeURIComponent(urlPath); } catch { res.writeHead(400); return res.end('bad request'), true; }
+  if (rel === '/' || rel === '') rel = '/index.html';
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR + path.sep)) { res.writeHead(403); res.end('forbidden'); return true; }
+  let stat;
+  try { stat = fs.statSync(file); } catch { return false; } // not a file: caller 404s
+  if (!stat.isFile()) return false;
+  let entry = staticCache.get(file);
+  if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+    const body = fs.readFileSync(file);
+    entry = {
+      mtimeMs: stat.mtimeMs, body,
+      gz: body.length > 1024 ? zlib.gzipSync(body, { level: 9 }) : null,
+      etag: '"' + crypto.createHash('sha1').update(body).digest('hex').slice(0, 16) + '"',
+    };
+    staticCache.set(file, entry);
+  }
+  const headers = {
+    'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+    // Filenames are stable across deploys, so revalidate every load
+    // (ETag makes unchanged files a cheap 304) — updates just appear.
+    'Cache-Control': 'no-cache',
+    ETag: entry.etag,
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (req.headers['if-none-match'] === entry.etag) { res.writeHead(304, headers); res.end(); return true; }
+  const useGz = entry.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  const payload = useGz ? entry.gz : entry.body;
+  if (useGz) { headers['Content-Encoding'] = 'gzip'; headers.Vary = 'Accept-Encoding'; }
+  headers['Content-Length'] = payload.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : payload);
+  return true;
+}
+function healthJson(res) {
+  let players = 0; for (const r of rooms.values()) players += r.size;
+  res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ ok: true, game: 'SteelScape', players, rooms: rooms.size, listings: listings.size, clans: clans.size, db: dbMode, uptimeSec: Math.round(process.uptime()) }));
+}
 const server = http.createServer((req, res) => {
-  if (req.url === '/' || req.url === '/health') {
-    let players = 0; for (const r of rooms.values()) players += r.size;
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, game: 'SteelScape', players, rooms: rooms.size, listings: listings.size, clans: clans.size, db: dbMode, uptimeSec: Math.round(process.uptime()) }));
-  } else { res.writeHead(404); res.end('not found'); }
+  const urlPath = (req.url || '/').split('?')[0];
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end('method not allowed'); }
+  if (urlPath === '/health' || urlPath === '/healthz') return healthJson(res);
+  if (serveStatic(req, res, urlPath)) return;
+  // No public/ client deployed yet: keep the old behaviour at / so the
+  // service still answers health-style instead of erroring.
+  if (urlPath === '/') return healthJson(res);
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('not found');
 });
 
 // ---------- WebSocket ----------
@@ -329,4 +386,4 @@ function applyState(p, s) {
 setInterval(() => { for (const ws of wss.clients) if (ws.readyState === 1) ws.ping(); }, 30000).unref();
 
 initDb().then(() =>
-  server.listen(PORT, () => console.log(`SteelScape server listening on port ${PORT} (health: GET /, db: ${dbMode})`)));
+  server.listen(PORT, () => console.log(`SteelScape server listening on port ${PORT} (game: GET /, health: GET /health, db: ${dbMode})`)));
