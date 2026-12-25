@@ -49,8 +49,18 @@ so GitHub's web upload can handle it.
    and a fresh character can't overwrite your server save.
 9. From then on: the site keeps a local copy in that browser and
    backs up to Neon under your callsign, so phone and PC stay in sync
-   through the server. No password yet — anyone who logs in with your
-   exact callsign could load it, so keep it yours.
+   through the server.
+9b. **Set your password (new):** first login *with* a password claims
+   your callsign — the server stores only a scrypt hash, and you get a
+   one-time recovery code (`SS-XXXX-XXXX-XXXX`) to screenshot/save.
+   Forgot password → login screen → reset with that code (it rotates).
+   Until you claim it, the callsign stays legacy/unprotected and
+   first-come — claim DrahMah promptly. Local/offline play always
+   works; a protected server soldier needs the password (or the
+   session token this browser saved). Admin mode unlocks for
+   authenticated callsigns in `ADMIN_CALLSIGNS` (default `drahmah`):
+   Settings → Admin / F10, chat `/help`. Friends + boss instances live
+   in the Clan tab.
 
 Future game updates work the same way: replace `index.html` (and
 `server.js` if it changed) in GitHub, commit, Render redeploys.
