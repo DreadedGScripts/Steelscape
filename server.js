@@ -16,7 +16,14 @@ const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS_PER_ROOM = 100;
 const MAX_MESSAGE_BYTES = 16 * 1024;
 const STATE_FILE = process.env.STEELSCAPE_STATE_FILE || path.join(__dirname, 'data', 'state.json');
-const ADMIN_CALLSIGNS = new Set(String(process.env.ADMIN_CALLSIGNS || 'drahmah').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+// Roles: owner (OWNER_CALLSIGNS, default David's DrahMah — cannot be
+// revoked in-game) > admin (granted in-game by the owner, persisted, or
+// bootstrap-listed in ADMIN_CALLSIGNS) > player. A role only ever
+// applies to a password-claimed callsign joined with a valid token:
+// typing someone's name is never enough.
+const parseCallsigns = v => new Set(String(v || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+const OWNER_CALLSIGNS = parseCallsigns(process.env.OWNER_CALLSIGNS || 'drahmah');
+const BOOTSTRAP_ADMINS = parseCallsigns(process.env.ADMIN_CALLSIGNS || '');
 
 // ---------- persistence (market listings + clans + player saves) ----------
 // Preferred: Neon free Postgres via DATABASE_URL env var (see README).
@@ -31,6 +38,62 @@ let clans = new Map();    // name(lower) -> {name, leader, members:Set of names}
 let playerSaves = new Map(); // name(lower) -> {name, data, updatedAt} (fallback mode only)
 let accounts = new Map();    // name(lower) -> {name, passHash, createdAt, updatedAt} (legacy recoveryHash may exist on old records; unused)
 let friendLists = new Map(); // name(lower) -> {name, friends:[display], requests:[display]}
+let grantedAdmins = new Map(); // name(lower) -> {name, grantedBy, grantedAt}
+let leaderboardHidden = new Map(); // name(lower) -> {name, hiddenBy, hiddenAt}
+let auditLog = []; // [{at, actor, action, target, detail}] newest last, capped
+/* Cheat detection + moderation. Detection, not prevention: the relay
+   is client-trusted, so flags queue evidence for owner/admin action.
+   High-severity flags auto-hide from leaderboards (owner can unhide);
+   bans/mutes/freezes only happen by admin action. */
+let cheatFlags = [];   // [{id, at, name, type, severity, evidence, reviewed}]
+let playerReports = []; // [{id, at, from, target, reason, detail, context, reviewed}]
+let modBans = new Map();   // key -> {name, until(0=permanent), reason, by, at}
+let modMutes = new Map();  // key -> {name, until, reason, by, at}
+let modFreezes = new Map(); // key -> {name, until, reason, by, at} (trade/market)
+let chatSettings = { filter: true, slowModeSecs: 0 };
+const recentChat = []; // last world-chat lines for report context
+const lastSaveStats = new Map(); // key -> {at, totalXp, credits, bossKills, skills}
+const flagDedupe = new Map(); // key|type -> at
+function addFlag(name, type, severity, evidence) {
+  if (!name || name.includes('~')) return;
+  const dk = `${name.toLowerCase()}|${type}`;
+  const now = Date.now();
+  if (now - (flagDedupe.get(dk) || 0) < 10 * 60 * 1000) return; // dedupe flood
+  flagDedupe.set(dk, now);
+  cheatFlags.push({ id: crypto.randomUUID(), at: now, name, type, severity, evidence: String(evidence).slice(0, 300), reviewed: false });
+  if (cheatFlags.length > 500) cheatFlags = cheatFlags.slice(-500);
+  console.log(`[flag] ${severity} ${type} ${name}: ${evidence}`);
+  persistFlag(cheatFlags[cheatFlags.length - 1]);
+  if (severity === 'high') { // every high-severity flag auto-hides; owner can unhide
+    const key = name.toLowerCase();
+    if (accounts.has(key) && !leaderboardHidden.has(key)) {
+      const h = { name: accounts.get(key).name, hiddenBy: 'auto-cheat-detection', hiddenAt: now };
+      leaderboardHidden.set(key, h); persistHidden(h);
+      audit('system', 'leaderboard-auto-hide', h.name, type);
+    }
+  }
+  saveState();
+}
+const modActive = (map, name) => {
+  const e = map.get(String(name || '').toLowerCase());
+  if (!e) return null;
+  if (e.until && e.until <= Date.now()) { map.delete(String(name).toLowerCase()); return null; }
+  return e;
+};
+const persistFlag = f => dbWrite('flag insert',
+  'INSERT INTO cheat_flags (id, at, name, type, severity, evidence, reviewed) VALUES ($1,to_timestamp($2/1000.0),$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET reviewed=EXCLUDED.reviewed',
+  [f.id, f.at, f.name, f.type, f.severity, f.evidence, f.reviewed]);
+const persistReport = r => dbWrite('report insert',
+  'INSERT INTO player_reports (id, at, from_name, target, reason, detail, context, reviewed) VALUES ($1,to_timestamp($2/1000.0),$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET reviewed=EXCLUDED.reviewed',
+  [r.id, r.at, r.from, r.target, r.reason, r.detail, JSON.stringify(r.context || []), r.reviewed]);
+const persistMod = (table, e) => dbWrite(`${table} upsert`,
+  `INSERT INTO ${table} (name_key, display_name, until_at, reason, by_name, at) VALUES ($1,$2,$3,$4,$5,to_timestamp($6/1000.0))
+   ON CONFLICT (name_key) DO UPDATE SET until_at=EXCLUDED.until_at, reason=EXCLUDED.reason, by_name=EXCLUDED.by_name, at=EXCLUDED.at`,
+  [e.name.toLowerCase(), e.name, e.until ? new Date(e.until).toISOString() : null, e.reason, e.by, e.at]);
+const deleteMod = (table, key) => dbWrite(`${table} delete`, `DELETE FROM ${table} WHERE name_key=$1`, [key]);
+const persistChatSettings = () => dbWrite('chat settings',
+  `INSERT INTO server_meta (key, value) VALUES ('chat_settings',$1) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
+  [JSON.stringify(chatSettings)]);
 let authSecret = process.env.AUTH_SECRET || null; // else generated + persisted (server_meta / state file)
 let db = null;            // pg Pool when Neon is connected
 let dbMode = 'file';      // 'neon' | 'file' | 'fallback' (URL set but failed)
@@ -43,6 +106,15 @@ function loadFileState() {
     for (const s of raw.playerSaves || []) playerSaves.set(s.name.toLowerCase(), s);
     for (const a of raw.accounts || []) accounts.set(a.name.toLowerCase(), a);
     for (const f of raw.friendLists || []) friendLists.set(f.name.toLowerCase(), f);
+    for (const a of raw.grantedAdmins || []) grantedAdmins.set(a.name.toLowerCase(), a);
+    for (const h of raw.leaderboardHidden || []) leaderboardHidden.set(h.name.toLowerCase(), h);
+    auditLog = Array.isArray(raw.auditLog) ? raw.auditLog.slice(-500) : [];
+    cheatFlags = Array.isArray(raw.cheatFlags) ? raw.cheatFlags.slice(-500) : [];
+    playerReports = Array.isArray(raw.playerReports) ? raw.playerReports.slice(-500) : [];
+    for (const e of raw.modBans || []) modBans.set(e.name.toLowerCase(), e);
+    for (const e of raw.modMutes || []) modMutes.set(e.name.toLowerCase(), e);
+    for (const e of raw.modFreezes || []) modFreezes.set(e.name.toLowerCase(), e);
+    if (raw.chatSettings) chatSettings = { filter: raw.chatSettings.filter !== false, slowModeSecs: Number(raw.chatSettings.slowModeSecs) || 0 };
     if (!authSecret && raw.authSecret) authSecret = raw.authSecret;
     console.log(`Loaded file state: ${listings.size} listings, ${clans.size} clans, ${playerSaves.size} saves, ${accounts.size} accounts`);
   } catch { /* first boot */ }
@@ -60,6 +132,15 @@ function saveState() { // file fallback only; no-op when Neon is live
         playerSaves: [...playerSaves.values()],
         accounts: [...accounts.values()],
         friendLists: [...friendLists.values()],
+        grantedAdmins: [...grantedAdmins.values()],
+        leaderboardHidden: [...leaderboardHidden.values()],
+        auditLog: auditLog.slice(-500),
+        cheatFlags: cheatFlags.slice(-500),
+        playerReports: playerReports.slice(-500),
+        modBans: [...modBans.values()],
+        modMutes: [...modMutes.values()],
+        modFreezes: [...modFreezes.values()],
+        chatSettings,
         authSecret,
       }, null, 2));
     } catch (e) { console.error('state save failed:', e.message); }
@@ -95,6 +176,43 @@ const persistFriends = f => dbWrite('friends upsert',
      requests=EXCLUDED.requests, updated_at=now()`,
   [f.name.toLowerCase(), f.name, JSON.stringify(f.friends), JSON.stringify(f.requests)]);
 
+const persistAdminGrant = a => dbWrite('admin grant upsert',
+  `INSERT INTO admin_grants (name_key, display_name, granted_by, granted_at)
+   VALUES ($1,$2,$3,to_timestamp($4/1000.0))
+   ON CONFLICT (name_key) DO UPDATE SET display_name=EXCLUDED.display_name,
+     granted_by=EXCLUDED.granted_by, granted_at=EXCLUDED.granted_at`,
+  [a.name.toLowerCase(), a.name, a.grantedBy, a.grantedAt]);
+const deleteAdminGrant = key => dbWrite('admin grant delete',
+  'DELETE FROM admin_grants WHERE name_key=$1', [key]);
+const persistHidden = h => dbWrite('leaderboard hide upsert',
+  `INSERT INTO leaderboard_hidden (name_key, display_name, hidden_by, hidden_at)
+   VALUES ($1,$2,$3,to_timestamp($4/1000.0))
+   ON CONFLICT (name_key) DO UPDATE SET display_name=EXCLUDED.display_name,
+     hidden_by=EXCLUDED.hidden_by, hidden_at=EXCLUDED.hidden_at`,
+  [h.name.toLowerCase(), h.name, h.hiddenBy, h.hiddenAt]);
+const deleteHidden = key => dbWrite('leaderboard hide delete',
+  'DELETE FROM leaderboard_hidden WHERE name_key=$1', [key]);
+
+// Role lookup. `authenticated` must mean: password account exists AND
+// this connection proved it (password or valid session token).
+function roleFor(name, authenticated) {
+  if (!authenticated) return 'player';
+  const key = String(name || '').toLowerCase();
+  if (OWNER_CALLSIGNS.has(key)) return 'owner';
+  if (BOOTSTRAP_ADMINS.has(key) || grantedAdmins.has(key)) return 'admin';
+  return 'player';
+}
+function audit(actor, action, target, detail) {
+  const entry = { at: Date.now(), actor, action, target: target || '', detail: detail || '' };
+  auditLog.push(entry);
+  if (auditLog.length > 500) auditLog = auditLog.slice(-500);
+  console.log(`[audit] ${actor} ${action}${target ? ' -> ' + target : ''}${detail ? ' (' + detail + ')' : ''}`);
+  dbWrite('audit insert',
+    'INSERT INTO admin_audit (at, actor, action, target, detail) VALUES (to_timestamp($1/1000.0),$2,$3,$4,$5)',
+    [entry.at, entry.actor, entry.action, entry.target, entry.detail]);
+  saveState();
+}
+
 async function initDb() {
   const url = process.env.DATABASE_URL;
   if (!url) { console.log('DATABASE_URL not set — using in-memory/file state (not durable on Render).'); loadFileState(); ensureSecret(); return; }
@@ -125,7 +243,32 @@ async function initDb() {
       CREATE TABLE IF NOT EXISTS friend_lists (
         name_key TEXT PRIMARY KEY, display_name TEXT, friends JSONB DEFAULT '[]'::jsonb,
         requests JSONB DEFAULT '[]'::jsonb, updated_at TIMESTAMPTZ DEFAULT now());
-      CREATE TABLE IF NOT EXISTS server_meta (key TEXT PRIMARY KEY, value TEXT);`);
+      CREATE TABLE IF NOT EXISTS server_meta (key TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE IF NOT EXISTS admin_grants (
+        name_key TEXT PRIMARY KEY, display_name TEXT, granted_by TEXT,
+        granted_at TIMESTAMPTZ DEFAULT now());
+      CREATE TABLE IF NOT EXISTS leaderboard_hidden (
+        name_key TEXT PRIMARY KEY, display_name TEXT, hidden_by TEXT,
+        hidden_at TIMESTAMPTZ DEFAULT now());
+      CREATE TABLE IF NOT EXISTS admin_audit (
+        id BIGSERIAL PRIMARY KEY, at TIMESTAMPTZ DEFAULT now(),
+        actor TEXT, action TEXT, target TEXT, detail TEXT);
+      CREATE TABLE IF NOT EXISTS cheat_flags (
+        id TEXT PRIMARY KEY, at TIMESTAMPTZ DEFAULT now(), name TEXT,
+        type TEXT, severity TEXT, evidence TEXT, reviewed BOOLEAN DEFAULT false);
+      CREATE TABLE IF NOT EXISTS player_reports (
+        id TEXT PRIMARY KEY, at TIMESTAMPTZ DEFAULT now(), from_name TEXT,
+        target TEXT, reason TEXT, detail TEXT, context JSONB DEFAULT '[]'::jsonb,
+        reviewed BOOLEAN DEFAULT false);
+      CREATE TABLE IF NOT EXISTS mod_bans (
+        name_key TEXT PRIMARY KEY, display_name TEXT, until_at TIMESTAMPTZ,
+        reason TEXT, by_name TEXT, at TIMESTAMPTZ DEFAULT now());
+      CREATE TABLE IF NOT EXISTS mod_mutes (
+        name_key TEXT PRIMARY KEY, display_name TEXT, until_at TIMESTAMPTZ,
+        reason TEXT, by_name TEXT, at TIMESTAMPTZ DEFAULT now());
+      CREATE TABLE IF NOT EXISTS mod_freezes (
+        name_key TEXT PRIMARY KEY, display_name TEXT, until_at TIMESTAMPTZ,
+        reason TEXT, by_name TEXT, at TIMESTAMPTZ DEFAULT now());`);
     const l = await db.query('SELECT * FROM market_listings ORDER BY created_at');
     for (const r of l.rows) listings.set(r.id, {
       id: r.id, sellerId: r.seller_id, sellerName: r.seller_name, item: r.item,
@@ -142,6 +285,31 @@ async function initDb() {
     });
     const f = await db.query('SELECT * FROM friend_lists');
     for (const r of f.rows) friendLists.set(r.name_key, { name: r.display_name, friends: r.friends || [], requests: r.requests || [] });
+    const ag = await db.query('SELECT * FROM admin_grants');
+    for (const r of ag.rows) grantedAdmins.set(r.name_key, {
+      name: r.display_name, grantedBy: r.granted_by,
+      grantedAt: r.granted_at ? new Date(r.granted_at).getTime() : Date.now(),
+    });
+    const lh = await db.query('SELECT * FROM leaderboard_hidden');
+    for (const r of lh.rows) leaderboardHidden.set(r.name_key, {
+      name: r.display_name, hiddenBy: r.hidden_by,
+      hiddenAt: r.hidden_at ? new Date(r.hidden_at).getTime() : Date.now(),
+    });
+    const cf = await db.query('SELECT * FROM cheat_flags ORDER BY at DESC LIMIT 500');
+    cheatFlags = cf.rows.reverse().map(r => ({ id: r.id, at: new Date(r.at).getTime(), name: r.name, type: r.type, severity: r.severity, evidence: r.evidence, reviewed: !!r.reviewed }));
+    const pr = await db.query('SELECT * FROM player_reports ORDER BY at DESC LIMIT 500');
+    playerReports = pr.rows.reverse().map(r => ({ id: r.id, at: new Date(r.at).getTime(), from: r.from_name, target: r.target, reason: r.reason, detail: r.detail, context: r.context || [], reviewed: !!r.reviewed }));
+    for (const [table, map] of [['mod_bans', modBans], ['mod_mutes', modMutes], ['mod_freezes', modFreezes]]) {
+      const rows = await db.query(`SELECT * FROM ${table}`);
+      for (const r of rows.rows) map.set(r.name_key, {
+        name: r.display_name, until: r.until_at ? new Date(r.until_at).getTime() : 0,
+        reason: r.reason || '', by: r.by_name || '', at: r.at ? new Date(r.at).getTime() : Date.now(),
+      });
+    }
+    const cs = await db.query("SELECT value FROM server_meta WHERE key='chat_settings'");
+    if (cs.rows[0]?.value) { try { const v = JSON.parse(cs.rows[0].value); chatSettings = { filter: v.filter !== false, slowModeSecs: Number(v.slowModeSecs) || 0 }; } catch {} }
+    const au = await db.query('SELECT * FROM admin_audit ORDER BY id DESC LIMIT 500');
+    auditLog = au.rows.reverse().map(r => ({ at: new Date(r.at).getTime(), actor: r.actor, action: r.action, target: r.target || '', detail: r.detail || '' }));
     if (!authSecret) {
       const m = await db.query("SELECT value FROM server_meta WHERE key='auth_secret'");
       if (m.rows[0]?.value) authSecret = m.rows[0].value;
@@ -153,7 +321,7 @@ async function initDb() {
       }
     }
     dbMode = 'neon';
-    console.log(`Neon Postgres connected: ${listings.size} listings, ${clans.size} clans, ${accounts.size} accounts loaded`);
+    console.log(`Neon Postgres connected: ${listings.size} listings, ${clans.size} clans, ${accounts.size} accounts, ${grantedAdmins.size} granted admins loaded`);
   } catch (e) {
     // Clear error + graceful fallback: game stays up, data is just not durable.
     console.error('DATABASE_URL set but Neon connection FAILED — falling back to in-memory/file state.');
@@ -186,7 +354,7 @@ function makeToken(name) {
   ensureSecret();
   const payload = Buffer.from(JSON.stringify({
     n: name.toLowerCase(), exp: Date.now() + 90 * 24 * 3600 * 1000,
-    adm: ADMIN_CALLSIGNS.has(name.toLowerCase()) ? 1 : 0,
+    adm: roleFor(name, true) !== 'player' ? 1 : 0, // informational; join recomputes the role
   })).toString('base64url');
   const sig = crypto.createHmac('sha256', authSecret).update(payload).digest('base64url');
   return `${payload}.${sig}`;
@@ -246,6 +414,185 @@ function friendPayload(name) {
   };
 }
 
+// ---------- leaderboards (real players only) ----------
+// Built server-side from password-claimed accounts that have a server
+// save. No NPCs, no AI soldiers, no unclaimed/blank-password names, no
+// filler: if one real player exists, the board has one row. Stats come
+// from player saves on this relay (not authoritative anti-cheat), so
+// owner/admin can hide a cheater from the board (persisted).
+const SKILL_IDS = ['marksmanship','firepower','armor','vitality','hacking','engineering',
+  'scavenging','medic','mobility','fishing','cooking','woodcutting','firemaking','mining',
+  'smithing','crafting','farming','thieving','hunter','chemistry','construction','bounty'];
+const BOSS_IDS = ['mech','queen','vex','warden','lt_reapers','lt_vultures','lt_covenant',
+  'lt_jackals','karg','mother','widow','sentinel','vault_sentinel','vault_warden'];
+// Legacy saves counted boss kills by enemy kind; map those onto boss ids.
+// gang_lt merged all four lieutenants, so it only counts toward the total.
+const LEGACY_BOSS_KIND = { mech:'mech', queen:'queen', vex:'vex', warden:'warden',
+  shield_bearer:'karg', ember_brute:'mother', glass_scorpion:'widow', sentinel_bot:'sentinel' };
+const XP_TABLE = (() => {
+  const t = [0, 0]; let pts = 0;
+  for (let lvl = 1; lvl < 99; lvl++) { pts += Math.floor(lvl + 300 * Math.pow(2, lvl / 7)); t[lvl + 1] = Math.floor(pts / 4); }
+  return t;
+})();
+const levelForXp = xp => { let l = 1; for (let i = 2; i <= 99; i++) if (xp >= XP_TABLE[i]) l = i; return l; };
+const clampXp = v => { const n = Number(v); return Number.isFinite(n) ? Math.min(200000000, Math.max(0, Math.floor(n))) : 0; };
+const clampKills = v => { const n = Number(v); return Number.isFinite(n) ? Math.min(1000000, Math.max(0, Math.floor(n))) : 0; };
+
+let leaderboardCache = null; // {at, entries:[stats per real account]}
+function invalidateLeaderboard() { leaderboardCache = null; }
+
+// Reassemble a chunked save (part 0 under the callsign, parts under
+// "<name>~<n>") or accept a raw game object. Returns null if unusable.
+function parseSaveData(head, partLookup) {
+  if (!head || typeof head !== 'object') return null;
+  if (head.kind !== 'ss-save') return head.xp ? head : null;
+  const of = Math.max(1, Math.min(64, Number(head.of) || 1));
+  const chunks = [String(head.chunk || '')];
+  for (let part = 1; part < of; part++) {
+    const d = partLookup(part);
+    if (!d || d.kind !== 'ss-save' || Number(d.part) !== part ||
+        Number(d.of) !== of || Number(d.savedAt) !== Number(head.savedAt)) return null;
+    chunks.push(String(d.chunk || ''));
+  }
+  try { const game = JSON.parse(chunks.join('')); return game && game.xp ? game : null; }
+  catch { return null; }
+}
+function statsFromGame(name, game) {
+  const skills = {};
+  let totalLevel = 0, totalXp = 0;
+  for (const id of SKILL_IDS) {
+    const xp = clampXp(game.xp?.[id]);
+    const level = levelForXp(xp);
+    skills[id] = { level, xp };
+    totalLevel += level; totalXp += xp;
+  }
+  const combat = Math.max(3, Math.floor(
+    (skills.armor.level + skills.vitality.level) / 4 +
+    0.325 * (skills.marksmanship.level + skills.firepower.level)));
+  const bosses = {};
+  for (const id of BOSS_IDS) bosses[id] = 0;
+  let totalBossKills = 0;
+  if (game.bossKillsById && typeof game.bossKillsById === 'object') {
+    for (const id of BOSS_IDS) { bosses[id] = clampKills(game.bossKillsById[id]); totalBossKills += bosses[id]; }
+    totalBossKills += clampKills(game.bossKillsById.lt_legacy);
+  } else if (game.bossKills && typeof game.bossKills === 'object') {
+    for (const [kind, count] of Object.entries(game.bossKills)) {
+      const n = clampKills(count);
+      totalBossKills += n;
+      const bossId = LEGACY_BOSS_KIND[kind];
+      if (bossId) bosses[bossId] += n;
+    }
+  }
+  const pvpKills = clampKills(game.pvp?.kills);
+  const pvpDeaths = clampKills(game.pvp?.deaths);
+  return { name, combat, totalLevel, totalXp, skills, bosses, totalBossKills, pvpKills, pvpDeaths };
+}
+/* Compare each new server save with the previous one: impossible
+   values and implausible gain rates become flags. Generous caps —
+   legit grinding (even efficient bossing) stays well under them. */
+function analyzeSave(name, game) {
+  if (!game || !game.xp || name.includes('~')) return;
+  const key = name.toLowerCase();
+  const now = Date.now();
+  let totalXp = 0;
+  for (const id of SKILL_IDS) {
+    const xp = Number(game.xp[id]);
+    if (!Number.isFinite(xp) || xp < 0 || xp > 200000000)
+      addFlag(name, 'impossible-xp', 'high', `${id} xp=${String(game.xp[id]).slice(0, 40)}`);
+    else totalXp += xp;
+  }
+  const credits = Number(game.credits);
+  if (!Number.isFinite(credits) || credits < 0 || credits > 2000000000)
+    addFlag(name, 'impossible-credits', 'high', `credits=${String(game.credits).slice(0, 40)}`);
+  const bossKills = game.bossKillsById && typeof game.bossKillsById === 'object'
+    ? Object.values(game.bossKillsById).reduce((a, n) => a + (Number(n) || 0), 0) : 0;
+  const prev = lastSaveStats.get(key);
+  if (prev) {
+    const hours = Math.max((now - prev.at) / 3600000, 1 / 60);
+    const xpGain = totalXp - prev.totalXp;
+    if (xpGain > 3000000 && xpGain / hours > 3000000)
+      addFlag(name, 'xp-rate', 'high', `+${xpGain.toLocaleString()} XP in ${Math.round(hours * 60)} min (${Math.round(xpGain / hours).toLocaleString()}/hr, cap 3,000,000/hr)`);
+    const creditGain = (Number.isFinite(credits) ? credits : 0) - prev.credits;
+    if (creditGain > 5000000 && creditGain / hours > 5000000)
+      addFlag(name, 'credit-rate', 'high', `+${creditGain.toLocaleString()} credits in ${Math.round(hours * 60)} min`);
+    const kcGain = bossKills - prev.bossKills;
+    if (kcGain > 60 && kcGain / hours > 120)
+      addFlag(name, 'boss-kc-rate', 'medium', `+${kcGain} boss KC in ${Math.round(hours * 60)} min`);
+  }
+  lastSaveStats.set(key, { at: now, totalXp, credits: Number.isFinite(credits) ? credits : 0, bossKills });
+}
+async function analyzeSaveData(player, data) {
+  try {
+    if (data && data.xp) return analyzeSave(player.name, data);
+    if (data && data.kind === 'ss-save' && Number(data.part) === Number(data.of) - 1) {
+      const base = player.name.split('~')[0];
+      const rows = new Map();
+      if (db) {
+        const r = await db.query("SELECT name, data FROM player_saves WHERE name=$1 OR name LIKE $2", [base, `${base}~%`]);
+        for (const row of r.rows) rows.set(String(row.name).toLowerCase(), row.data);
+      } else {
+        for (const sv of playerSaves.values()) rows.set(sv.name.toLowerCase(), sv.data);
+      }
+      const game = parseSaveData(rows.get(base.toLowerCase()), part => rows.get(`${base.toLowerCase()}~${part}`));
+      if (game) analyzeSave(base, game);
+    }
+  } catch (e) { console.error('save analysis failed:', e.message); }
+}
+async function leaderboardEntries() {
+  if (leaderboardCache && Date.now() - leaderboardCache.at < 15000) return leaderboardCache.entries;
+  // Gather every stored save row, then keep only password accounts.
+  const rows = new Map(); // stored name(lower) -> data
+  if (db) {
+    const r = await db.query('SELECT name, data FROM player_saves');
+    for (const row of r.rows) rows.set(String(row.name).toLowerCase(), row.data);
+  } else {
+    for (const s of playerSaves.values()) rows.set(s.name.toLowerCase(), s.data);
+  }
+  const entries = [];
+  for (const [key, account] of accounts) {
+    const head = rows.get(key);
+    if (!head) continue; // claimed but never saved: not on the board yet
+    const game = parseSaveData(head, part => rows.get(`${key}~${part}`));
+    if (!game) continue;
+    entries.push({ key, ...statsFromGame(account.name, game) });
+  }
+  leaderboardCache = { at: Date.now(), entries };
+  return entries;
+}
+async function leaderboardBoard(board, category, search, viewerName) {
+  const all = (await leaderboardEntries()).filter(e => !leaderboardHidden.has(e.key));
+  const isBoss = board === 'bosses';
+  const isPvp = board === 'pvp';
+  const cat = isBoss
+    ? (BOSS_IDS.includes(category) ? category : 'total')
+    : (SKILL_IDS.includes(category) ? category : 'overall');
+  const value = e => isPvp ? e.pvpKills : isBoss
+    ? (cat === 'total' ? e.totalBossKills : e.bosses[cat])
+    : (cat === 'overall' ? e.totalLevel : e.skills[cat].level);
+  const tiebreak = e => isPvp ? -e.pvpDeaths : isBoss ? e.totalBossKills : (cat === 'overall' ? e.totalXp : e.skills[cat].xp);
+  const sorted = [...all].sort((a, b) =>
+    value(b) - value(a) || tiebreak(b) - tiebreak(a) || a.name.localeCompare(b.name));
+  const row = (e, rank) => ({
+    rank, name: e.name, role: roleFor(e.name, true), combat: e.combat,
+    totalLevel: e.totalLevel, totalXp: e.totalXp,
+    level: (isBoss || isPvp) ? null : (cat === 'overall' ? e.totalLevel : e.skills[cat].level),
+    xp: (isBoss || isPvp) ? null : (cat === 'overall' ? e.totalXp : e.skills[cat].xp),
+    kills: (isBoss || isPvp) ? value(e) : null, totalBossKills: e.totalBossKills,
+    pvpKills: e.pvpKills, pvpDeaths: e.pvpDeaths,
+    you: !!viewerName && e.key === viewerName.toLowerCase(),
+  });
+  const ranked = sorted.map((e, i) => row(e, i + 1));
+  const q = String(search || '').trim().toLowerCase();
+  const rows = (q ? ranked.filter(r => r.name.toLowerCase().includes(q)) : ranked).slice(0, 50);
+  const you = viewerName ? ranked.find(r => r.you) || null : null;
+  return {
+    type: 'leaderboard', event: 'board', board: isPvp ? 'pvp' : isBoss ? 'bosses' : 'skills', category: isPvp ? 'kills' : cat,
+    rows, you, totalPlayers: ranked.length,
+    hiddenYou: !!viewerName && leaderboardHidden.has(viewerName.toLowerCase()),
+    updatedAt: leaderboardCache?.at || Date.now(),
+  };
+}
+
 // ---------- helpers ----------
 const clean = (s, max) => String(s ?? '').replace(/[<>\u0000-\u001f]/g, '').trim().slice(0, max);
 const num = (v, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : 0; };
@@ -258,7 +605,7 @@ function broadcast(roomName, obj, exceptId) {
   for (const p of room(roomName).values()) if (p.id !== exceptId) send(p.ws, obj);
 }
 function publicPlayer(p) {
-  return { id: p.id, name: p.name, clan: p.clan || null, x: p.x, y: p.y, z: p.z, facing: p.facing, hp: p.hp, maxHp: p.maxHp, level: p.level, gear: p.gear || null, instanceId: p.instanceId || null, bossId: p.bossId || null, admin: !!p.admin };
+  return { id: p.id, name: p.name, clan: p.clan || null, x: p.x, y: p.y, z: p.z, facing: p.facing, hp: p.hp, maxHp: p.maxHp, level: p.level, gear: p.gear || null, instanceId: p.instanceId || null, bossId: p.bossId || null, admin: !!p.admin, role: p.role || 'player' };
 }
 
 // simple per-connection rate limiter: buckets of timestamps
@@ -307,7 +654,7 @@ function serveIndex(req, res) {
 function healthJson(res) {
   let players = 0; for (const r of rooms.values()) players += r.size;
   res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify({ ok: true, game: 'SteelScape', players, rooms: rooms.size, listings: listings.size, clans: clans.size, accounts: accounts.size, instances: instances.size, db: dbMode, uptimeSec: Math.round(process.uptime()) }));
+  res.end(JSON.stringify({ ok: true, game: 'SteelScape', players, rooms: rooms.size, listings: listings.size, clans: clans.size, accounts: accounts.size, admins: grantedAdmins.size, instances: instances.size, db: dbMode, uptimeSec: Math.round(process.uptime()) }));
 }
 const server = http.createServer((req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
@@ -329,7 +676,8 @@ wss.on('connection', (ws) => {
   const player = {
     id: crypto.randomUUID(), ws, name: null, room: null, clan: null,
     x: 0, y: 0, z: 0, facing: 0, hp: 100, maxHp: 100, level: 1, gear: null, rates: {},
-    authenticated: false, admin: false, instanceId: null, bossId: null,
+    authenticated: false, admin: false, role: 'player', instanceId: null, bossId: null,
+    joinedAt: 0, pvpGraceUntil: 0, inPvpZone: false, lastPvpHitAt: 0,
   };
   send(ws, { type: 'hello', id: player.id, protocol: 1, hint: 'send {type:"join",name:"YourName",room:"world-1"}' });
 
@@ -347,9 +695,11 @@ wss.on('connection', (ws) => {
       const fail = (code, error) => send(ws, { type: 'auth', event: action, ok: false, code, error, name });
       if (!name || name.includes('~')) return fail('bad-name', 'Enter your callsign first.');
       const account = accounts.get(key);
-      const isAdminName = ADMIN_CALLSIGNS.has(key);
+      const role = roleFor(name, !!account || action === 'register'); // register claims the account
+      const isAdminName = role !== 'player';
+      const ownerUnclaimed = OWNER_CALLSIGNS.has(key) && !account;
       if (action === 'status') {
-        return send(ws, { type: 'auth', event: 'status', ok: true, name, hasAccount: !!account, hasSave: await hasSaveFor(name), admin: !!account && isAdminName });
+        return send(ws, { type: 'auth', event: 'status', ok: true, name, hasAccount: !!account, hasSave: await hasSaveFor(name), admin: isAdminName, role, ownerUnclaimed });
       }
       if (action === 'register') {
         if (account) return fail('account-exists', 'That callsign already has a password. Log in with it instead.');
@@ -358,19 +708,19 @@ wss.on('connection', (ws) => {
         const now = Date.now();
         const acct = { name, passHash: await hashSecret(password), createdAt: now, updatedAt: now };
         accounts.set(key, acct); persistAccount(acct); saveState();
-        return send(ws, { type: 'auth', event: 'register', ok: true, name, token: makeToken(name), admin: isAdminName });
+        return send(ws, { type: 'auth', event: 'register', ok: true, name, token: makeToken(name), admin: isAdminName, role });
       }
       if (action === 'login') {
         if (!account) return send(ws, { type: 'auth', event: 'login', ok: false, code: 'no-account', error: 'No password set for that callsign yet.', name, hasSave: await hasSaveFor(name) });
         if (!authFailOk(key)) return fail('locked', 'Too many wrong passwords. Wait a while, then try again.');
         if (!(await verifySecret(String(msg.password || ''), account.passHash))) { authFailed(key); return fail('bad-password', 'Wrong password for that callsign.'); }
         authFails.delete(key);
-        return send(ws, { type: 'auth', event: 'login', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
+        return send(ws, { type: 'auth', event: 'login', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName, role });
       }
       if (action === 'token') {
         const data = account && verifyToken(msg.token, name);
         if (!data) return fail('bad-token', 'Session expired — log in with your password.');
-        return send(ws, { type: 'auth', event: 'token', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
+        return send(ws, { type: 'auth', event: 'token', ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName, role });
       }
       if (action === 'change') {
         if (!account) return fail('no-account', 'No password set for that callsign yet.');
@@ -382,7 +732,7 @@ wss.on('connection', (ws) => {
         account.passHash = await hashSecret(password);
         account.updatedAt = Date.now();
         persistAccount(account); saveState();
-        return send(ws, { type: 'auth', event: action, ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName });
+        return send(ws, { type: 'auth', event: action, ok: true, name: account.name, token: makeToken(account.name), admin: isAdminName, role });
       }
       return fail('bad-action', 'Unknown account action.');
     }
@@ -401,13 +751,24 @@ wss.on('connection', (ws) => {
           return send(ws, { type: 'error', code: 'auth-required', error: 'password required for this callsign' });
         }
         player.authenticated = true;
-        player.admin = ADMIN_CALLSIGNS.has(baseName.toLowerCase());
       }
+      const ban = modActive(modBans, baseName);
+      if (ban && !OWNER_CALLSIGNS.has(baseName.toLowerCase())) {
+        return send(ws, { type: 'error', code: 'banned',
+          error: `Banned${ban.until ? ` until ${new Date(ban.until).toLocaleString()}` : ' permanently'}${ban.reason ? `: ${ban.reason}` : ''}. Appeals are manual — talk to David.` });
+      }
+      if ([...room(player.room).values()].some(p => p.name && p.name.toLowerCase() === baseName.toLowerCase() && !player.name.includes('~')))
+        addFlag(baseName, 'duplicate-session', 'low', 'second concurrent session with same callsign');
+      player.role = roleFor(baseName, player.authenticated);
+      player.admin = player.role !== 'player';
       const r = room(player.room);
       if (r.size >= MAX_PLAYERS_PER_ROOM) return send(ws, { type: 'error', error: 'room full' });
       if (msg.state) applyState(player, msg.state);
+      player.joinedAt = Date.now();
+      player.pvpGraceUntil = Date.now() + 10000; // loading protection
+      player.inPvpZone = inPvpZone(player.x, player.y);
       r.set(player.id, player);
-      send(ws, { type: 'welcome', id: player.id, room: player.room, players: [...r.values()].map(publicPlayer), listings: [...listings.values()], admin: player.admin, authenticated: player.authenticated, friends: player.room === 'world-1' ? friendPayload(baseName) : null });
+      send(ws, { type: 'welcome', id: player.id, room: player.room, players: [...r.values()].map(publicPlayer), listings: [...listings.values()], admin: player.admin, role: player.role, ownerUnclaimed: OWNER_CALLSIGNS.has(baseName.toLowerCase()) && !account, authenticated: player.authenticated, friends: player.room === 'world-1' ? friendPayload(baseName) : null });
       broadcast(player.room, { type: 'presence', event: 'join', player: publicPlayer(player) }, player.id);
       return;
     }
@@ -424,13 +785,29 @@ wss.on('connection', (ws) => {
 
       case 'chat': {
         if (!rateOk(player, 'chat', 6, 5000)) return send(ws, { type: 'error', error: 'chat rate limited' });
-        const text = clean(msg.text, 240); if (!text) return;
+        const mute = modActive(modMutes, player.name);
+        if (mute) return send(ws, { type: 'error', code: 'muted', error: `You are muted${mute.until ? ` until ${new Date(mute.until).toLocaleString()}` : ' permanently'}${mute.reason ? `: ${mute.reason}` : ''}` });
+        if (chatSettings.slowModeSecs > 0 && player.role === 'player'
+            && Date.now() - (player.lastChatAt || 0) < chatSettings.slowModeSecs * 1000)
+          return send(ws, { type: 'error', code: 'slow-mode', error: `Slow mode: one message every ${chatSettings.slowModeSecs}s.` });
+        let text = clean(msg.text, 240); if (!text) return;
+        if (chatSettings.filter) {
+          text = text
+            .replace(/https?:\/\/\S+/gi, '[link removed]')
+            .replace(/\b(free\s*(credits|gold|items)|visit\s+\S+\.(com|net|xyz|io))\b/gi, '[filtered]')
+            .replace(/\b(fuck|shit|bitch|cunt|nigger|faggot)\w*/gi, '****');
+        }
+        player.lastChatAt = Date.now();
         const channel = ['world', 'clan', 'trade'].includes(msg.channel) ? msg.channel : 'world';
         const out = { type: 'chat', channel, from: player.name, fromId: player.id, clan: player.clan, text, at: Date.now() };
         if (channel === 'clan') {
           if (!player.clan) return send(ws, { type: 'error', error: 'not in a clan' });
           for (const p of room(player.room).values()) if (p.clan === player.clan) send(p.ws, out);
-        } else broadcast(player.room, out); // includes sender (echo confirms delivery)
+        } else {
+          recentChat.push({ from: player.name, text, at: Date.now() });
+          if (recentChat.length > 30) recentChat.shift();
+          broadcast(player.room, out); // includes sender (echo confirms delivery)
+        }
         return;
       }
 
@@ -438,6 +815,8 @@ wss.on('connection', (ws) => {
       // The game client must verify both sides confirmed before swapping.
       case 'trade': {
         if (!rateOk(player, 'trade', 10, 5000)) return send(ws, { type: 'error', error: 'trade rate limited' });
+        const freeze = modActive(modFreezes, player.name);
+        if (freeze) return send(ws, { type: 'error', code: 'frozen', error: `Trading is frozen for your account${freeze.until ? ` until ${new Date(freeze.until).toLocaleString()}` : ''}${freeze.reason ? `: ${freeze.reason}` : ''}` });
         const target = room(player.room).get(String(msg.to || ''));
         if (!target) return send(ws, { type: 'error', error: 'trade target not online' });
         const action = ['request', 'offer', 'accept', 'decline', 'cancel', 'confirm'].includes(msg.action) ? msg.action : null;
@@ -449,6 +828,10 @@ wss.on('connection', (ws) => {
       // ---- market exchange scaffolding ----
       case 'market': {
         if (!rateOk(player, 'market', 10, 5000)) return send(ws, { type: 'error', error: 'market rate limited' });
+        const mFreeze = modActive(modFreezes, player.name);
+        if (mFreeze && msg.action !== 'search') return send(ws, { type: 'error', code: 'frozen', error: `Market is frozen for your account${mFreeze.until ? ` until ${new Date(mFreeze.until).toLocaleString()}` : ''}${mFreeze.reason ? `: ${mFreeze.reason}` : ''}` });
+        if (msg.action === 'list' && (Number(msg.price) > 10000000 || Number(msg.qty) > 100000))
+          addFlag(player.name, 'market-abuse', 'medium', `listed ${clean(msg.item, 48)} x${msg.qty} @ ${msg.price}`);
         if (msg.action === 'list') {
           const item = clean(msg.item, 48); if (!item) return send(ws, { type: 'error', error: 'bad item' });
           const listing = { id: crypto.randomUUID(), sellerId: player.id, sellerName: player.name, item, qty: int(msg.qty, 1, 1e9), price: int(msg.price, 1, 1e12), createdAt: Date.now() };
@@ -522,6 +905,8 @@ wss.on('connection', (ws) => {
           playerSaves.set(player.name.toLowerCase(), { name: player.name, data: msg.data, updatedAt: Date.now() });
           saveState();
         }
+        invalidateLeaderboard();
+        void analyzeSaveData(player, msg.data);
         return send(ws, { type: 'saved', at: Date.now(), db: dbMode });
       }
       case 'load': {
@@ -658,19 +1043,234 @@ wss.on('connection', (ws) => {
         return send(ws, { type: 'error', error: 'bad instance action' });
       }
 
-      // ---- admin (server-verified callsign + password token) ----
+      // ---- leaderboards: real password accounts with saves only ----
+      // ---- PvP warzone: server-relayed, zone-validated. Relay-trusted
+      // (clients own HP/inventory), but the server refuses anything
+      // outside the marked zone, during grace, or across a huge level gap.
+      case 'pvp': {
+        if (!rateOk(player, 'pvp', 30, 10000)) return send(ws, { type: 'error', code: 'pvp-rate', error: 'pvp rate limited' });
+        const now = Date.now();
+        if (msg.action === 'hit') {
+          const target = room(player.room).get(String(msg.to || ''));
+          const reject = (code, error) => send(ws, { type: 'pvp', event: 'rejected', code, error });
+          if (!target || target.id === player.id) return reject('pvp-target', 'Target not online.');
+          if (!inPvpZone(player.x, player.y) || !inPvpZone(target.x, target.y)) return reject('pvp-zone', 'PvP is only allowed inside the marked PvP Warzone.');
+          if (now < player.pvpGraceUntil || now < target.pvpGraceUntil) return reject('pvp-grace', 'Entry protection — give them a few seconds.');
+          if (Math.abs((player.level || 1) - (target.level || 1)) > 20) return reject('pvp-level', 'Level difference too big for PvP (max 20).');
+          if (Math.hypot(player.x - target.x, player.y - target.y) > 14) return reject('pvp-range', 'Target out of range.');
+          if (now - player.lastPvpHitAt < 500) return reject('pvp-rate', 'Too fast.');
+          player.lastPvpHitAt = now;
+          if (Number(msg.dmg) > 60) addFlag(player.name, 'pvp-damage', 'high', `sent PvP hit dmg=${msg.dmg} (cap 60)`);
+          const dmg = int(msg.dmg, 0, 60);
+          return send(target.ws, { type: 'pvp', event: 'hit', from: player.name, fromId: player.id, dmg, weapon: clean(msg.weapon, 48) });
+        }
+        if (msg.action === 'died') {
+          // Victim reports death; carried pack goes to the killer.
+          // Worn gear + bank never move. Server checks the victim was
+          // actually in the zone; items are relayed, not created.
+          if (!inPvpZone(player.x, player.y)) return send(ws, { type: 'pvp', event: 'rejected', code: 'pvp-zone', error: 'Death outside the warzone drops nothing.' });
+          const killer = room(player.room).get(String(msg.killerId || ''));
+          const items = Array.isArray(msg.items) ? msg.items.slice(0, 28)
+            .map(i => ({ item: clean(i.item, 48), qty: int(i.qty, 1, 100000) })).filter(i => i.item) : [];
+          if (killer && killer.id !== player.id) {
+            send(killer.ws, { type: 'pvp', event: 'loot', from: player.name, fromId: player.id, items });
+            broadcast(player.room, { type: 'pvp', event: 'killfeed', killer: killer.name, victim: player.name });
+          }
+          player.pvpGraceUntil = now + 10000; // respawn protection
+          return;
+        }
+        return send(ws, { type: 'error', error: 'bad pvp action' });
+      }
+
+      case 'leaderboard': {
+        if (!rateOk(player, 'leaderboard', 20, 10000)) return send(ws, { type: 'error', error: 'leaderboard rate limited' });
+        if (msg.action !== 'get') return send(ws, { type: 'error', error: 'bad leaderboard action' });
+        try {
+          return send(ws, await leaderboardBoard(
+            ['bosses', 'pvp'].includes(msg.board) ? msg.board : 'skills',
+            clean(msg.category, 32), clean(msg.search, 24), player.name));
+        } catch (e) {
+          console.error('leaderboard failed:', e.message);
+          return send(ws, { type: 'error', error: 'leaderboard unavailable right now' });
+        }
+      }
+
+      case 'report': {
+        if (!rateOk(player, 'report', 5, 60000)) return send(ws, { type: 'error', error: 'report rate limited' });
+        const target = clean(msg.to, 24);
+        if (!target || target.toLowerCase() === player.name.toLowerCase())
+          return send(ws, { type: 'error', error: 'bad report target' });
+        const report = {
+          id: crypto.randomUUID(), at: Date.now(), from: player.name, target,
+          reason: clean(msg.reason, 40) || 'other', detail: clean(msg.detail, 240),
+          context: recentChat.slice(-8), reviewed: false,
+        };
+        playerReports.push(report);
+        if (playerReports.length > 500) playerReports = playerReports.slice(-500);
+        persistReport(report); saveState();
+        return send(ws, { type: 'report', event: 'filed', target });
+      }
+
+      // ---- admin (server-verified role: owner > granted admin) ----
       case 'admin': {
-        if (!player.admin) return send(ws, { type: 'error', error: 'admin only' });
+        // Re-verify on every action: role can be revoked mid-session.
+        player.role = roleFor(player.name, player.authenticated);
+        player.admin = player.role !== 'player';
+        if (!player.admin) {
+          addFlag(player.name, 'admin-attempt', 'medium', `non-admin tried admin action '${clean(msg.action, 32)}'`);
+          return send(ws, { type: 'error', code: 'admin-only', error: 'admin only' });
+        }
+        const targetName = clean(msg.to, 24);
+        const targetKey = targetName.toLowerCase();
+        const pushRole = name => {
+          for (const p of room('world-1').values()) {
+            if (!p.name || p.name.toLowerCase() !== name.toLowerCase()) continue;
+            p.role = roleFor(p.name, p.authenticated);
+            p.admin = p.role !== 'player';
+            send(p.ws, { type: 'admin', event: 'role', role: p.role, admin: p.admin });
+            broadcast(p.room, { type: 'presence', event: 'update', player: publicPlayer(p) }, p.id);
+          }
+        };
+        const accessList = () => ({
+          type: 'admin', event: 'access-list',
+          owners: [...OWNER_CALLSIGNS].map(k => accounts.get(k)?.name || k),
+          bootstrap: [...BOOTSTRAP_ADMINS].filter(k => !OWNER_CALLSIGNS.has(k))
+            .map(k => accounts.get(k)?.name || k),
+          admins: [...grantedAdmins.values()]
+            .sort((a, b) => a.grantedAt - b.grantedAt)
+            .map(a => ({ name: a.name, grantedBy: a.grantedBy, grantedAt: a.grantedAt })),
+          hidden: [...leaderboardHidden.values()]
+            .map(h => ({ name: h.name, hiddenBy: h.hiddenBy, hiddenAt: h.hiddenAt })),
+        });
         if (msg.action === 'announce') {
           const text = clean(msg.text, 240); if (!text) return;
+          audit(player.name, 'announce', '', text.slice(0, 80));
           return broadcast(player.room, { type: 'chat', channel: 'world', from: `[ADMIN] ${player.name}`, fromId: player.id, clan: null, text, at: Date.now() });
         }
         if (msg.action === 'kick') {
-          const target = onlineByName(clean(msg.to, 24));
+          const target = onlineByName(targetName);
           if (!target) return send(ws, { type: 'error', error: 'player not online' });
+          audit(player.name, 'kick', target.name, '');
           send(target.ws, { type: 'error', code: 'kicked', error: 'kicked by admin' });
           try { target.ws.close(); } catch {}
           return send(ws, { type: 'admin', event: 'kicked', name: target.name });
+        }
+        if (msg.action === 'hide' || msg.action === 'unhide') {
+          const account = accounts.get(targetKey);
+          if (!targetName || !account)
+            return send(ws, { type: 'error', code: 'admin-unclaimed', error: `${targetName || 'That callsign'} has no password account, so they are not on the leaderboard.` });
+          if (msg.action === 'hide') {
+            const h = { name: account.name, hiddenBy: player.name, hiddenAt: Date.now() };
+            leaderboardHidden.set(targetKey, h); persistHidden(h);
+          } else {
+            leaderboardHidden.delete(targetKey); deleteHidden(targetKey);
+          }
+          audit(player.name, msg.action === 'hide' ? 'leaderboard-hide' : 'leaderboard-unhide', account.name, '');
+          saveState();
+          return send(ws, { type: 'admin', event: msg.action === 'hide' ? 'hidden' : 'unhidden', name: account.name, hidden: accessList().hidden });
+        }
+        if (msg.action === 'list-hidden') {
+          return send(ws, { type: 'admin', event: 'hidden-list', hidden: accessList().hidden });
+        }
+        // ---- moderation (owner + granted admins; permanent ban and
+        // unban are owner-only below) ----
+        const modList = () => ({
+          type: 'admin', event: 'mod-list',
+          flags: cheatFlags.slice(-100).reverse(),
+          reports: playerReports.slice(-100).reverse(),
+          bans: [...modBans.values()], mutes: [...modMutes.values()], freezes: [...modFreezes.values()],
+          chatSettings, audit: auditLog.slice(-60).reverse(),
+        });
+        if (msg.action === 'mod-list') return send(ws, modList());
+        if (msg.action === 'flag-review' || msg.action === 'report-review') {
+          const list = msg.action === 'flag-review' ? cheatFlags : playerReports;
+          const item = list.find(f => f.id === String(msg.id || ''));
+          if (item) {
+            item.reviewed = true;
+            if (msg.action === 'flag-review') persistFlag(item); else persistReport(item);
+            audit(player.name, msg.action, item.target || item.name || '', '');
+            saveState();
+          }
+          return send(ws, modList());
+        }
+        if (msg.action === 'chat-filter' || msg.action === 'slow-mode') {
+          if (msg.action === 'chat-filter') chatSettings.filter = msg.enabled !== false;
+          else chatSettings.slowModeSecs = Math.max(0, Math.min(120, int(msg.secs, 0, 120)));
+          persistChatSettings(); saveState();
+          audit(player.name, msg.action, '', JSON.stringify(chatSettings));
+          return send(ws, modList());
+        }
+        if (['warn', 'mute', 'unmute', 'ban', 'freeze', 'unfreeze'].includes(msg.action)) {
+          if (!targetName) return send(ws, { type: 'error', error: 'enter a callsign' });
+          if (OWNER_CALLSIGNS.has(targetKey))
+            return send(ws, { type: 'error', code: 'admin-owner', error: 'The owner cannot be moderated.' });
+          const reason = clean(msg.reason, 160);
+          const hours = Math.max(0, Math.min(24 * 365, Number(msg.hours) || 0));
+          const until = hours > 0 ? Date.now() + hours * 3600000 : 0;
+          if (msg.action === 'ban' && until === 0 && player.role !== 'owner')
+            return send(ws, { type: 'error', code: 'owner-only', error: 'Permanent bans are owner-only. Pick a duration.' });
+          const entry = { name: accounts.get(targetKey)?.name || targetName, until, reason, by: player.name, at: Date.now() };
+          const online = onlineByName(targetName);
+          if (msg.action === 'warn') {
+            if (online) send(online.ws, { type: 'admin', event: 'warned', from: player.name, reason });
+          } else if (msg.action === 'mute') {
+            modMutes.set(targetKey, entry); persistMod('mod_mutes', entry);
+            if (online) send(online.ws, { type: 'admin', event: 'muted', until, reason });
+          } else if (msg.action === 'unmute') {
+            modMutes.delete(targetKey); deleteMod('mod_mutes', targetKey);
+          } else if (msg.action === 'freeze') {
+            modFreezes.set(targetKey, entry); persistMod('mod_freezes', entry);
+            if (online) send(online.ws, { type: 'admin', event: 'frozen', until, reason });
+          } else if (msg.action === 'unfreeze') {
+            modFreezes.delete(targetKey); deleteMod('mod_freezes', targetKey);
+          } else if (msg.action === 'ban') {
+            modBans.set(targetKey, entry); persistMod('mod_bans', entry);
+            if (online) {
+              send(online.ws, { type: 'error', code: 'banned', error: `Banned${until ? ` until ${new Date(until).toLocaleString()}` : ' permanently'}${reason ? `: ${reason}` : ''}` });
+              try { online.ws.close(); } catch {}
+            }
+          }
+          audit(player.name, `mod-${msg.action}`, entry.name, `${reason}${until ? ` until ${new Date(until).toISOString()}` : msg.action === 'ban' || msg.action === 'mute' ? ' permanent' : ''}`);
+          saveState();
+          return send(ws, { ...modList(), event: 'mod-done', action: msg.action, name: entry.name });
+        }
+        if (msg.action === 'unban') {
+          if (player.role !== 'owner')
+            return send(ws, { type: 'error', code: 'owner-only', error: 'Unbanning is owner-only.' });
+          modBans.delete(targetKey); deleteMod('mod_bans', targetKey);
+          audit(player.name, 'mod-unban', targetName, '');
+          saveState();
+          return send(ws, { ...modList(), event: 'mod-done', action: 'unban', name: targetName });
+        }
+        // Grant / revoke / list: owner only. Granted admins cannot
+        // promote anyone or touch the owner.
+        if (player.role !== 'owner')
+          return send(ws, { type: 'error', code: 'owner-only', error: 'Only the owner can grant or revoke admin access.' });
+        if (msg.action === 'list') return send(ws, accessList());
+        if (msg.action === 'grant') {
+          const account = accounts.get(targetKey);
+          if (!targetName || !account)
+            return send(ws, { type: 'error', code: 'admin-unclaimed', error: `${targetName || 'That callsign'} must set a password first — admin access is tied to their password account, not just a name.` });
+          if (OWNER_CALLSIGNS.has(targetKey))
+            return send(ws, { type: 'error', code: 'admin-owner', error: `${account.name} is already the owner.` });
+          const grant = { name: account.name, grantedBy: player.name, grantedAt: Date.now() };
+          grantedAdmins.set(targetKey, grant); persistAdminGrant(grant); saveState();
+          audit(player.name, 'admin-grant', account.name, '');
+          pushRole(account.name);
+          return send(ws, { ...accessList(), event: 'granted', name: account.name });
+        }
+        if (msg.action === 'revoke') {
+          if (OWNER_CALLSIGNS.has(targetKey))
+            return send(ws, { type: 'error', code: 'admin-owner', error: 'The owner cannot be revoked in-game.' });
+          if (BOOTSTRAP_ADMINS.has(targetKey) && !grantedAdmins.has(targetKey))
+            return send(ws, { type: 'error', code: 'admin-bootstrap', error: `${targetName} is an admin from the ADMIN_CALLSIGNS server setting — remove them there.` });
+          const existing = grantedAdmins.get(targetKey);
+          if (!existing)
+            return send(ws, { type: 'error', code: 'admin-not-admin', error: `${targetName || 'That callsign'} is not a granted admin.` });
+          grantedAdmins.delete(targetKey); deleteAdminGrant(targetKey); saveState();
+          audit(player.name, 'admin-revoke', existing.name, '');
+          pushRole(existing.name); // takes effect immediately if online
+          return send(ws, { ...accessList(), event: 'revoked', name: existing.name });
         }
         return send(ws, { type: 'error', error: 'bad admin action' });
       }
@@ -696,10 +1296,31 @@ wss.on('connection', (ws) => {
   ws.on('error', () => {});
 });
 
+/* PvP Warzone: the ONLY place players can fight players. East of
+   Checkpoint Delta. Client mirrors these bounds for signs/map/skull. */
+const PVP_ZONE = { x0: 90, x1: 136, y0: 28, y1: 80 };
+const inPvpZone = (x, y) => x >= PVP_ZONE.x0 && x < PVP_ZONE.x1 && y >= PVP_ZONE.y0 && y < PVP_ZONE.y1;
 function applyState(p, s) {
   if (!s || typeof s !== 'object') return;
   if ('x' in s) p.x = num(s.x, -1000, 2000);
   if ('y' in s) p.y = num(s.y, -1000, 2000);
+  if (p.name && p.joinedAt && ('x' in s || 'y' in s)) {
+    const nowMs = Date.now();
+    if (p.lastPosAt && nowMs - p.lastPosAt < 2000) {
+      const jump = Math.hypot(p.x - (p.lastX ?? p.x), p.y - (p.lastY ?? p.y));
+      const secs = Math.max((nowMs - p.lastPosAt) / 1000, 0.05);
+      // Run speed is ~7 tiles/s; dropships/respawns are big jumps but
+      // rare — flag only repeated impossible speed (dedupe handles one-offs
+      // becoming a single low flag; severity rises via evidence review).
+      if (jump > 25 && jump / secs > 40) addFlag(p.name, 'teleport', jump > 120 ? 'medium' : 'low', `moved ${Math.round(jump)} tiles in ${secs.toFixed(1)}s`);
+    }
+    if (p.x < -2 || p.x > 346 || p.y < -2 || p.y > 234)
+      addFlag(p.name, 'out-of-bounds', 'medium', `position ${Math.round(p.x)},${Math.round(p.y)}`);
+    p.lastX = p.x; p.lastY = p.y; p.lastPosAt = nowMs;
+  }
+  const nowInZone = inPvpZone(p.x, p.y);
+  if (nowInZone && !p.inPvpZone && p.joinedAt) p.pvpGraceUntil = Math.max(p.pvpGraceUntil, Date.now() + 5000); // entry protection
+  p.inPvpZone = nowInZone;
   if ('z' in s) p.z = num(s.z, -100, 500);
   if ('facing' in s) p.facing = num(s.facing, -Math.PI * 2, Math.PI * 2);
   if ('hp' in s) p.hp = int(s.hp, 0, 100000);

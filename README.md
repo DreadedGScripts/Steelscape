@@ -183,3 +183,54 @@ friends/testing; add real accounts before any public launch.
    trade, market, clan chat, save/load and abuse guards.
 4. To test against Neon locally: `DATABASE_URL='postgresql://...' npm start`
    — never commit that string anywhere.
+
+## Admin access, leaderboards, PvP, cheat detection & moderation (2026-12-26)
+
+- **Roles:** owner (`OWNER_CALLSIGNS` env, default `drahmah`, cannot be
+  revoked in-game) > granted admin > player. Role only applies when the
+  callsign has a password account AND the connection proved it
+  (password/session token) — typing the name alone gets player role.
+  `ADMIN_CALLSIGNS` env still works as bootstrap extra admins.
+- **Granting:** owner only, Admin panel (F10 / Settings → Admin) →
+  Access: enter callsign, Grant/Revoke. Target must have set a
+  password first. Grants persist in Neon (`admin_grants`) + file
+  fallback; revocation pushes the new role immediately and the client
+  closes the admin menu and clears god/noclip/speed. Granted admins
+  cannot grant/revoke or touch the owner. Grants/revokes/kicks/
+  announces/moderation are audit-logged (`admin_audit` + file).
+- **Claim DrahMah ASAP:** if the owner callsign has no password yet,
+  login/settings warn loudly — first-come claiming makes that account
+  the keys to the game.
+- **Leaderboards:** Skills (overall + per-skill), Bosses (total +
+  per-boss) and PvP kills, built server-side from password accounts
+  WITH a server save only. No NPCs/AI/unclaimed names, no filler.
+  Top 50 + search, owner/admin badges, pinned "you" row. Stats come
+  from relay-server saves (not authoritative anti-cheat); owner/admin
+  can hide a cheater (persisted `leaderboard_hidden`), and
+  high-severity progression flags auto-hide.
+- **PvP Warzone:** marked region east of Checkpoint Delta
+  (x 90–136, y 28–80). Server refuses PvP hits outside it, during
+  10s join / 5s entry grace, across >20 combat-level gap, or out of
+  range. Death drops the carried pack to the killer; worn gear and
+  bank are safe. K/D tracked in the save + PvP leaderboard tab.
+  Relay-trusted: clients own HP/inventory.
+- **Cheat detection (detection, not prevention):** save-to-save
+  XP/credit/boss-KC gain rates, impossible values, teleport speed,
+  out-of-bounds, PvP damage anomalies, market abuse, duplicate
+  sessions, non-admin admin attempts → persisted flags
+  (`cheat_flags`) with evidence, deduped. No auto-ban.
+- **Moderation:** Admin → Moderation queue (flags + player reports
+  with chat context), warn / mute / kick / timed ban / trade-market
+  freeze with reason shown to the player; permanent ban and unban are
+  owner-only. Bans block join, mutes block chat, freezes block
+  trade/market — all enforced server-side, persisted in Neon
+  (`mod_bans`/`mod_mutes`/`mod_freezes`/`player_reports`) + file
+  fallback, surviving redeploy. Chat profanity/scam-link filter and
+  slow-mode toggles. Appeals are manual via David; no recovery codes.
+- **3D only:** the 2D renderer was removed. WebGL is required; if it
+  can't start, the game shows a WebGL-required screen with
+  troubleshooting instead of a blank page. Old `mode:'2d'` settings
+  load into 3D.
+- Tests: `node test/test.js` (21), `node test/auth.test.js` (42),
+  `node test/admin-leaderboard.test.js` (32),
+  `node test/pvp-moderation.test.js` (26).
